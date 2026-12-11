@@ -2,7 +2,7 @@
 
 CS 452 final project, Fall 2026. Alec Zaitz.
 
-Vuely records its customer calls in Attio, our CRM. This project copies every call transcript into Postgres, has AI pull out what customers ask for with their exact words, and lets the team search it by keyword or by meaning. It groups the same request across calls so we can count how many companies want it.
+Vuely records its customer calls in Attio, our CRM. This project copies every call transcript into Postgres, has AI pull out what customers ask for with their exact words, and lets the team ask it questions. A chat searches the calls by keyword and by meaning, then answers with a reference to each call it used. It groups the same request across calls so we can count how many companies want it.
 
 [Initial design](initial-design.md) · [Hours log](log.md)
 
@@ -10,7 +10,7 @@ Vuely records its customer calls in Attio, our CRM. This project copies every ca
 
 [![The Call insights page in Vuely's admin app](demo.gif)](demo.mp4)
 
-Click for the full 41-second video. It shows the ranked list, who asked for a request, the type filter, and one question run through both searches. The page, the search and the grouping are the real ones. The calls are made up ([demo-data.sql](demo-data.sql)), because real customer calls can't go in a public repo.
+Click for the full 32-second video. It asks the chat a question, shows the answer with its sources, asks a follow-up, then opens the ranked list and who asked for the top request. The page, the search and the grouping are the real ones. The calls are made up ([demo-data.sql](demo-data.sql)), because real customer calls can't go in a public repo.
 
 ## Why this project interests me
 
@@ -149,7 +149,7 @@ I tested both on two passage sizes: the stored 150 to 220 words, and a 100-word 
 | Keyword | about 100 words | 1.13 |
 | Meaning | about 100 words | 2.20 |
 
-Keyword search found the exact passage twice as often. Search by meaning returned more results that were on topic. Smaller passages helped meaning and hurt keyword in both tests. So the page shows both lists side by side.
+Keyword search found the exact passage twice as often. Search by meaning returned more results that were on topic. Smaller passages helped meaning and hurt keyword in both tests. So the chat takes its sources from both lists in turn, and the page can still show the two lists side by side.
 
 Test 1 leans toward keyword search, because AI wrote each insight sentence while reading that passage and the two share rare words.
 
@@ -172,6 +172,7 @@ Each repeat of a request points at one head insight through `grouped_into_insigh
 
 - **Reading calls.** `gpt-6.2-sol` reads one call per request and returns insights in a fixed JSON shape. It read 464 transcripts and 250 notes in 24 minutes for about $18.
 - **Embeddings.** About 9.4 million tokens for about $0.20.
+- **Answering questions.** The chat gives `gpt-6.2-sol` the top 8 results from both searches as numbered sources. It may answer only from them and has to cite the ones it uses. Each reference shows the company, whether it came from a call or a note, and the minute in the call.
 - **Grading.** A small model graded the 287 results in test 2.
 
 ## How I used AI to build it
