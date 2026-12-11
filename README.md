@@ -2,96 +2,200 @@
 
 CS 452 final project, Fall 2026. Alec Zaitz.
 
-Vuely records its sales and customer calls in Attio, our CRM. This project copies every call transcript and note into Postgres so the team can search them and pull out what customers ask for.
+Vuely records its customer calls in Attio, our CRM. This project copies every call transcript into Postgres, has AI pull out what customers ask for with their exact words, and lets the team search it by keyword or by meaning. It groups the same request across calls so we can count how many companies want it.
 
-The plan I started from is in [initial-design.md](initial-design.md). My hours are in [log.md](log.md).
+[Initial design](initial-design.md) · [Hours log](log.md)
 
-## Tables so far
+## Demo
+
+[![The Call insights page in Vuely's admin app](demo.gif)](demo.mp4)
+
+Click for the full 41-second video. It shows the ranked list, who asked for a request, the type filter, and one question run through both searches. The page, the search and the grouping are the real ones. The calls are made up ([demo-data.sql](demo-data.sql)), because real customer calls can't go in a public repo.
+
+## Why this project interests me
+
+I work at Vuely, where we build software for sign companies. We have 557 recorded customer calls and nobody has time to listen to them again, so we decide what to build from memory.
+
+I want that decision to come from the calls: a list of what to build, ranked by how many customers asked and how badly they need it, with their own words as proof. The team will keep using this after the class, so I built it inside our real product.
+
+## How it works
+
+```mermaid
+flowchart LR
+  A[Attio CRM<br/>calls and notes] -->|loader, read only| B[(Postgres on Neon)]
+  B --> C[Passages<br/>150 to 220 words]
+  C --> D[AI reads each call]
+  D -->|kept only if its quote<br/>is in the transcript| E[Insights]
+  C --> F[Embeddings]
+  E --> F
+  F --> G[Search by keyword<br/>and by meaning]
+  F --> H[Group the same request<br/>across calls]
+  G --> I[Call insights page<br/>in the admin app]
+  H --> I
+```
+
+Each step is a command that can run again without making duplicates.
 
 ```mermaid
 erDiagram
-  cs_calls ||--o| cs_call_transcripts : "has raw transcript"
+  cs_calls ||--o| cs_call_transcripts : "raw transcript"
   cs_calls ||--o{ cs_call_passages : "cut into"
-  cs_calls }o..o{ cs_attio_notes : "same Attio meeting, no foreign key"
+  cs_calls ||--o| cs_insight_runs : "read once by AI"
+  cs_attio_notes ||--o| cs_insight_runs : "read once by AI"
+  cs_insight_runs ||--o{ cs_customer_insights : "wrote"
+  cs_call_passages ||--o{ cs_customer_insights : "source passage"
+  cs_customer_insights ||--o{ cs_customer_insights : "grouped into"
 
   cs_calls {
     uuid id PK
     varchar attio_recording_id UK
-    varchar attio_meeting_id
     varchar attio_company_id
-    text title
     timestamptz started_at
-    timestamptz ended_at
-    text recording_url
     jsonb raw_meeting
-    jsonb raw_recording
   }
   cs_call_transcripts {
     uuid call_id PK, FK
-    jsonb raw "every page Attio returned, one word per item"
-    timestamptz fetched_at
+    jsonb raw "one word per item, as Attio returned it"
   }
   cs_call_passages {
     uuid id PK
     uuid call_id FK
     int seq "unique with call_id"
     real start_sec
-    real end_sec
     text text "Speaker: what they said"
-    int word_count
+    vector embedding "1,536 numbers"
+    tsvector search "generated from text"
   }
   cs_attio_notes {
     uuid id PK
     varchar attio_note_id UK
-    varchar parent_object
-    varchar parent_record_id
-    varchar attio_meeting_id
-    text title
     text content
-    varchar author_type
-    varchar author_id
-    timestamptz noted_at
-    jsonb raw
+    vector embedding
+  }
+  cs_insight_runs {
+    uuid id PK
+    uuid call_id FK "unique"
+    uuid note_id FK "unique"
+    varchar model
+    int insights_dropped "quote not in the source"
+    jsonb raw_output
+  }
+  cs_customer_insights {
+    uuid id PK
+    uuid source_call_id FK
+    uuid source_passage_id FK
+    varchar type "feature_request, bug, workflow_pain and 3 more"
+    text text "one sentence written by AI"
+    text quote "the customer's words"
+    varchar in_product "yes, no or unclear"
+    varchar urgency "blocker, wants or mention"
+    uuid grouped_into_insight_id FK
+    vector embedding
+    tsvector search "generated from text and quote"
   }
 ```
 
-## What's loaded
-
-| Table | Rows |
+| Loaded | Rows |
 |---|---|
-| `cs_calls` | 555 |
-| `cs_call_transcripts` | 462 |
-| `cs_call_passages` | 18,512 |
-| `cs_attio_notes` | 2,031 |
+| Calls, from 215 companies | 557 |
+| Transcripts | 464 |
+| Passages | 18,573 |
+| Notes | 2,031 |
+| Insights | 8,204 |
 
-A second run of the loader took 184 seconds and added 0 rows to every table.
+Of the insights, 1,724 are things to build: what the product doesn't do yet, plus bugs.
 
-## Design decisions
+## Two searches, both in Postgres
 
-**Built inside Vuely's admin app.** The initial design left this open. A standalone database would have been simpler for class, but the team would have had to move it later to use it. The tables live in Vuely's main Postgres database on Neon, and I built them on a Neon child branch so nothing touched the shared database.
+**Keyword** uses full-text search on a generated `tsvector` column with a GIN index. `plainto_tsquery` wants every word of the question in the row, which found nothing for a full sentence, so the query swaps each `&` for `|` and lets `ts_rank` sort.
 
-**Attio stays the source of truth.** The database holds a copy. Each table has a unique column for the Attio ID, and the loader writes with `INSERT ... ON CONFLICT DO UPDATE` on that column. Running it again updates rows in place and never adds a duplicate.
+```sql
+select id, ts_rank(search, q.query) as score
+from cs_call_passages
+cross join (
+  select replace(plainto_tsquery('english', $1)::text, ' & ', ' | ')::tsquery as query
+) q
+where search @@ q.query
+order by score desc limit 10;
+```
 
-**One row per recording, not per meeting.** A meeting in Attio can have more than one recording. 555 recordings came from 526 meetings.
+**Meaning** uses pgvector. Each row has an embedding from OpenAI's `text-embedding-3-small`, the model from the class RAG assignment, and an HNSW index finds the nearest rows.
 
-**Raw responses go in `jsonb` columns.** Each call keeps the meeting and recording exactly as Attio returned them, and each transcript keeps every page of the word-level response. If I change how I cut passages, I can cut them again from the stored transcript without asking Attio. This costs space: the raw transcripts take 66 MB and the passages take 21 MB.
+```sql
+select id, 1 - (embedding <=> $1::vector) as score
+from cs_call_passages
+order by embedding <=> $1::vector limit 10;
+```
 
-**Search rows are passages of 150 to 220 words.** Attio returns a transcript one word at a time, with a speaker and a time for each word. A single word is useless to search and a whole 45-minute call is too broad. The loader groups words into speaker turns, then adds whole turns to a passage until it has at least 150 words. A turn that would push a passage past 220 words starts the next one. Only a turn longer than 220 words on its own gets cut, and it's cut at the end of a sentence. Passages average 161 words and none is over 220.
+### Which is better?
 
-**A passage keeps who spoke and when.** The text reads `Speaker: what they said`, one line per speaker. Each row has its start and end time in seconds and its position in the call, so a search result can link to the moment in the recording and show the passages before and after it. Passages don't overlap.
+I tested both on two passage sizes: the stored 150 to 220 words, and a 100-word cut of the same transcripts.
 
-**This differs from the class RAG assignment on purpose.** That assignment stored one row per sentence. Conference talks have one speaker and written sentences. Calls are back and forth, and a request often takes a question and an answer to make sense. I'll test a 100-word passage size against this one when I build search.
+**Test 1, find a known passage.** I used each insight's sentence as the question and checked whether the search returned the passage that holds its quote. 2,000 insights.
 
-**A transcript and its passages are written in one transaction.** A stored transcript always has its passages, so the loader can skip any recording that already has a transcript.
+| Search | Passage size | First result | In first 10 |
+|---|---|---|---|
+| Keyword | 150 to 220 words | 21.3% | 41.1% |
+| Meaning | 150 to 220 words | 9.0% | 21.6% |
+| Keyword | about 100 words | 19.3% | 37.5% |
+| Meaning | about 100 words | 10.6% | 24.3% |
 
-**An empty transcript is not stored.** Attio marks 93 of the 555 recordings as complete but returns no words for them. The loader stores nothing for those, so the next run asks Attio again.
+**Test 2, answer a plain question.** I wrote 15 questions the team would ask, and a small model marked each of the first 5 results on topic or not.
 
-**Notes link to a meeting without a foreign key.** `cs_calls` has one row per recording, so the Attio meeting ID isn't unique there and a foreign key can't point at it. Both tables store the meeting ID as a plain column.
+| Search | Passage size | On topic, out of 5 |
+|---|---|---|
+| Keyword | 150 to 220 words | 1.40 |
+| Meaning | 150 to 220 words | 1.80 |
+| Keyword | about 100 words | 1.13 |
+| Meaning | about 100 words | 2.20 |
 
-**The loader stays under Attio's rate limits.** It only sends GET requests, works on 4 meetings at a time, and waits as long as Attio asks when it gets a 429.
+Keyword search found the exact passage twice as often. Search by meaning returned more results that were on topic. Smaller passages helped meaning and hurt keyword in both tests. So the page shows both lists side by side.
 
-**pgvector is turned on in the same migration.** The search step adds embedding columns, and the extension has to exist first.
+Test 1 leans toward keyword search, because AI wrote each insight sentence while reading that passage and the two share rare words.
+
+## Grouping the same request
+
+Each repeat of a request points at one head insight through `grouped_into_insight_id`. The insight with the most others within 0.77 cosine similarity becomes a head, then the next among those left, and every other insight joins its nearest head. A group's size is the number of different companies in it, so one talkative customer can't push a request up the list.
+
+641 groups hold 2,091 of the 8,204 insights. I picked 0.77 by reading sample pairs at each similarity level. Near that number, about 11 of 12 pairs ask for the same thing.
+
+## What I learned
+
+1. **Keyword search and vector search fail in different ways.** I expected vector search to win everything. It lost 2 to 1 at finding a known passage and won on open questions, so I kept both.
+2. **Passage size is a trade.** The class RAG assignment stored one row per sentence. I measured two sizes and the two searches wanted opposite things. I keep the raw word-level transcripts so I can cut passages again without calling Attio.
+3. **An approximate index is a trade too.** For 100 lookups the HNSW index took 212 ms and an exact scan took 10.2 seconds. The index found 30 of the 34 right answers the exact scan found.
+4. **Make the AI show its evidence, then check it in code.** Every insight carries a quote, and it is kept only if those words are in the transcript. That check threw out 113 insights.
+5. **Don't trust labels in someone else's data.** Attio labels a customer with our teammate's name when they share a microphone. A rule that dropped quotes labeled as staff threw out 11 real customer quotes in the first 10 calls.
+6. **A similarity cutoff under-counts.** The same request worded two ways can land in two groups, so I read each count as "at least this many".
+
+## AI in the project
+
+- **Reading calls.** `gpt-6.2-sol` reads one call per request and returns insights in a fixed JSON shape. It read 464 transcripts and 250 notes in 24 minutes for about $18.
+- **Embeddings.** About 9.4 million tokens for about $0.20.
+- **Grading.** A small model graded the 287 results in test 2.
+
+## How I used AI to build it
+
+I built this with Claude Code, an AI coding agent. I split the work into 7 issues. For each one the agent read the code, came back with a short plan and the decisions that were mine, and built after I answered.
+
+My decisions shaped the database: build inside our admin app, cut passages at speaker turns, skip 1,773 auto-logged dialer notes, record whether the product already does each thing, and count a group by companies. The agent wrote the code and ran it on a copy of the database.
+
+I didn't take its word for results. Every schema change ran twice to prove a rerun is safe, the quote check runs in code, and the search comparison exists because "vector search is better" was a guess until it was measured.
+
+## Failover, scaling, performance, authentication, concurrency
+
+- **Failover.** The tables live in Vuely's Postgres on Neon, which can restore to an earlier point in time. Attio stays the source of truth, so a lost copy can be rebuilt: the loader refills calls and passages, and the AI steps redo the rest for about $18. All of this ran on a Neon child branch and is not in production yet.
+- **Scaling.** Embeddings are most of the size, about 6 KB a row. A year of calls takes under 1 GB. Grouping compares every insight to every other one in memory, which is fine at 8,204 and won't be at a few hundred thousand. The fix is to ask the HNSW index for each insight's neighbors.
+- **Performance.** Both searches use an index, checked with `EXPLAIN`. The keyword column is stored, so Postgres doesn't parse 18,573 passages on every search.
+- **Authentication.** The page is in our admin app and runs the staff check before it reads anything. The Attio key is read-only and lives in the macOS Keychain. No key is in any file.
+- **Concurrency.** The loader works on 4 meetings at a time and backs off on a 429. A transcript and its passages are written in one transaction. Every write is `INSERT ... ON CONFLICT DO UPDATE` on the Attio ID, so a rerun can't make duplicates. Grouping replaces the old groups in one transaction.
+
+## What's next
+
+- Match each Attio company to its Vuely account, so a request can be weighed by who asked.
+- Check the AI's reading against calls I label by hand.
+- Merge groups that a similarity cutoff keeps apart.
 
 ## Privacy
 
-Real call data stays in a private database and never goes in this repo.
+Real call data stays in a private database, and the code lives in Vuely's private repository. The queries, tables and numbers above are the real ones.
