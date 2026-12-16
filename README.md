@@ -38,23 +38,37 @@ Each step is a command that can run again without making duplicates.
 
 ### What happens when I ask a question?
 
-The calls are already in Postgres when I hit send. An AI planner reads my question and up to three previous exchanges, so it can tell what I mean by a follow-up like “Who said that?” It picks a query and any filters, like “bugs” or “last month.” My code runs the SQL.
+The calls are already in Postgres when I hit send. The first AI model reads my question and up to three previous exchanges. It returns a JSON plan with a search mode, topic and filters. For example, “last month” becomes `since_days = 30`. My code checks the plan and passes the values into SQL I've already written.
 
 ```mermaid
-flowchart LR
-  Q["My question<br/>and recent chat"] --> P{"AI picks<br/>a query"}
-  P -->|One topic| T["Postgres searches by<br/>keyword and meaning"]
-  P -->|Ranking| G["Postgres ranks themes<br/>by distinct companies"]
-  T --> S["The app numbers<br/>the sources"]
-  G --> S
-  S --> A["AI answers<br/>with citations"]
+---
+config:
+  flowchart:
+    rankSpacing: 28
+    nodeSpacing: 30
+    padding: 10
+    wrappingWidth: 300
+---
+flowchart TD
+  Q["My question + recent chat"] --> P["AI picks a query type and filters<br/>The app checks the JSON plan"]
+  P -->|Topic search| T["Embed “offline surveys” once<br/>Search insights and passages"]
+  T --> K["2 keyword queries<br/>Match words with @@<br/>Rank with ts_rank"]
+  T --> V["2 vector queries<br/>Use pgvector to sort<br/>by cosine distance"]
+  K --> F["The app combines rankings by row ID<br/>Up to 7 insights and 3 passages"]
+  V --> F
+  P -->|Feature ranking| G["Select active insights where<br/>type = 'feature_request'"]
+  G --> C["GROUP BY head_id<br/>COUNT(DISTINCT company_key)"]
+  C --> R["Rank by company count<br/>One example per group, up to 12"]
+  F --> S["The app sends the question,<br/>numbered sources and any totals"]
+  R --> S
+  S --> A["A second model answers from the<br/>evidence and cites its sources"]
 ```
 
-**“What do shops say about offline surveys?”** Postgres searches insights and transcript passages two ways. Keyword search can match “surveys.” For meaning, the app turns the topic into a vector and Postgres compares it with the vectors already stored. That can connect “offline” to “no cell service,” the words Demo shop 2 used at **8:50** in the [sample transcript](demo-data.sql#L23-L24).
+**“What do shops say about offline surveys?”** The planner picks `search` and extracts the topic `offline surveys`. With no filters, the app runs **four searches in parallel**. It runs [both queries](#two-searches-both-in-postgres) on each of two tables, `cs_customer_insights` and `cs_call_passages`. Keyword search can match “surveys.” Vector search can connect “offline” to “no cell service,” the words Demo shop 2 used at **8:50** in the [sample transcript](demo-data.sql#L23-L24).
 
-**“What are the most requested features?”** Postgres counts distinct companies in each group of requests. In the demo, five calls mention monument sign mockups, but two are from the same shop. That's **four companies**. The chat gets the counts and one example from each top group.
+**“What are the most requested features?”** The planner picks `grouped` and filters for feature requests. Postgres groups matching insights by their shared request ID (`head_id`) and counts each company once per group. In the demo, five calls mention monument sign mockups, but two are from the same shop. That's **four companies**.
 
-The app numbers the sources and sends them to the AI along with my question. When the AI writes `[1]`, the chat turns it into a link to the first source so I can check the quote or passage. If nothing matches, the app says so and skips the answer model.
+**How does the AI know what to cite?** The app numbers the results. I ask a second model to use only those sources and any database totals, cite each claim and say when the evidence falls short. When it writes `[1]`, the chat links to the first source. If nothing matches, the app skips the second model entirely.
 
 ### What the database stores
 
@@ -128,6 +142,8 @@ erDiagram
 Of the insights, 1,724 are things to build: what the product doesn't do yet, plus bugs.
 
 ## Two searches, both in Postgres
+
+The SQL below shows simplified versions of the top-10 passage queries I used in the comparison. In the chat, each search can return up to 10 insights and 4 passages before the app combines the rankings. The chat also gives keyword matches a bonus when they contain all the search terms.
 
 **Keyword** uses full-text search on a generated `tsvector` column with a GIN index. `plainto_tsquery` wants every word of the question in the row, which found nothing for a full sentence, so the query swaps each `&` for `|` and lets `ts_rank` sort.
 
