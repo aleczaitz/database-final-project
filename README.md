@@ -2,7 +2,7 @@
 
 CS 452 final project, Fall 2026. Alec Zaitz.
 
-Vuely records its customer calls in Attio, our CRM. This project copies every call transcript into Postgres, has AI pull out what customers ask for with their exact words, and lets the team ask it questions. A chat searches the calls by keyword and by meaning, then answers with a reference to each call it used. It groups the same request across calls so we can count how many companies want it.
+Vuely records its customer calls in Attio, our CRM. This project copies every call transcript into Postgres and uses AI to pull out what customers ask for in their own words. We can [ask the chat](#what-happens-when-i-ask-a-question) about a specific topic or see which features customers request most often. Each answer points back to the calls and notes it used.
 
 [Initial design](initial-design.md) · [Hours log](log.md)
 
@@ -35,6 +35,28 @@ flowchart LR
 ```
 
 Each step is a command that can run again without making duplicates.
+
+### What happens when I ask a question?
+
+The calls are already in Postgres when I hit send. An AI planner reads my question and up to three previous exchanges, so it can tell what I mean by a follow-up like “Who said that?” It picks a query and any filters, like “bugs” or “last month.” My code runs the SQL.
+
+```mermaid
+flowchart LR
+  Q["My question<br/>and recent chat"] --> P{"AI picks<br/>a query"}
+  P -->|One topic| T["Postgres searches by<br/>keyword and meaning"]
+  P -->|Ranking| G["Postgres ranks themes<br/>by distinct companies"]
+  T --> S["The app numbers<br/>the sources"]
+  G --> S
+  S --> A["AI answers<br/>with citations"]
+```
+
+**“What do shops say about offline surveys?”** Postgres searches insights and transcript passages two ways. Keyword search can match “surveys.” For meaning, the app turns the topic into a vector and Postgres compares it with the vectors already stored. That can connect “offline” to “no cell service,” the words Demo shop 2 used at **8:50** in the [sample transcript](demo-data.sql#L23-L24).
+
+**“What are the most requested features?”** Postgres counts distinct companies in each group of requests. In the demo, five calls mention monument sign mockups, but two are from the same shop. That's **four companies**. The chat gets the counts and one example from each top group.
+
+The app numbers the sources and sends them to the AI along with my question. When the AI writes `[1]`, the chat turns it into a link to the first source so I can check the quote or passage. If nothing matches, the app says so and skips the answer model.
+
+### What the database stores
 
 ```mermaid
 erDiagram
@@ -149,7 +171,7 @@ I tested both on two passage sizes: the stored 150 to 220 words, and a 100-word 
 | Keyword | about 100 words | 1.13 |
 | Meaning | about 100 words | 2.20 |
 
-Keyword search found the exact passage twice as often. Search by meaning returned more results that were on topic. Smaller passages helped meaning and hurt keyword in both tests. So the chat takes its sources from both lists in turn, and the page can still show the two lists side by side.
+Keyword search found the exact passage twice as often. Search by meaning returned more results that were on topic. Smaller passages helped meaning and hurt keyword in both tests. For topic questions, the chat combines the two rankings using reciprocal rank fusion. A row near the top of both lists gets credit from both and appears only once.
 
 Test 1 leans toward keyword search, because AI wrote each insight sentence while reading that passage and the two share rare words.
 
@@ -172,7 +194,7 @@ Each repeat of a request points at one head insight through `grouped_into_insigh
 
 - **Reading calls.** `gpt-6.2-sol` reads one call per request and returns insights in a fixed JSON shape. It read 464 transcripts and 250 notes in 24 minutes for about $18.
 - **Embeddings.** About 9.4 million tokens for about $0.20.
-- **Answering questions.** The chat gives `gpt-6.2-sol` the top 8 results from both searches as numbered sources. It may answer only from them and has to cite the ones it uses. Each reference shows the company, whether it came from a call or a note, and the minute in the call.
+- **Answering questions.** `gpt-5.6-luna` plans the query. A topic search without filters returns up to 7 insights and 3 transcript passages. A ranking returns totals and examples from up to 12 groups. I ask `gpt-6.2-sol` to answer only from that evidence and cite the sources it uses.
 - **Grading.** A small model graded the 287 results in test 2.
 
 ## How I used AI to build it
